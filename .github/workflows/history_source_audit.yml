@@ -1,0 +1,131 @@
+name: BOATRACE history source audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Restore existing history cache (read only)
+        uses: actions/cache/restore@v4
+        with:
+          path: history_state
+          key: boatrace-source-audit-${{ github.run_id }}
+          restore-keys: |
+            boatrace-history-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect original K data and download errors
+        shell: bash
+        run: |
+          mkdir -p source_audit
+          python -m pip install lhafile requests
+          python - <<'PY'
+          import csv
+          import hashlib
+          import json
+          import sqlite3
+          import tempfile
+          from datetime import date
+          from pathlib import Path
+          from collections import Counter
+          import lhafile
+          import requests
+
+          ROOT = Path('history_state')
+          OUT = Path('source_audit')
+          OUT.mkdir(exist_ok=True)
+          DB = ROOT / 'boatrace_history.sqlite'
+          START, END = '2021-12-04', '2026-12-03'
+          DATES = ['2021-12-04', '2022-06-01', '2024-01-01', '2026-09-27',
+                   '2026-10-30', '2026-10-31', '2026-11-01', '2026-11-15', '2026-12-03']
+          headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                     'Referer': 'https://www1.mbrace.or.jp/od2/K/dindex.html', 'Accept': '*/*'}
+          manifest = {'window': [START, END], 'database_present': DB.is_file(), 'samples': [],
+                      'notes': ['Original archives copied to temporary directory only; no cache save.',
+                                'Database opened mode=ro; no history/model upload or training.',
+                                'Sample extraction is not a full five-year validation.']}
+          if DB.is_file():
+              with sqlite3.connect(DB.resolve().as_uri() + '?mode=ro', uri=True) as con:
+                  manifest['actual_min_max_rows'] = list(con.execute('SELECT MIN(date),MAX(date),COUNT(*) FROM results').fetchone())
+                  logs = list(con.execute('SELECT date,status,rows,message,updated_at FROM download_log WHERE date BETWEEN ? AND ? ORDER BY date', (START, END)))
+                  manifest['status_counts'] = dict(Counter(r[1] for r in logs))
+                  with (OUT / 'download_log_non_ok.csv').open('w', encoding='utf-8-sig', newline='') as f:
+                      w = csv.writer(f); w.writerow(['date','status','rows','message','updated_at'])
+                      w.writerows(r for r in logs if r[1] != 'OK')
+          cached = {p.name.lower():p for p in ROOT.rglob('*.lzh')} if ROOT.is_dir() else {}
+          manifest['cached_lzh_count'] = len(cached)
+          session = requests.Session()
+
+          def extract_sample(payload, ds, rec):
+              if len(payload) <= 100 or b'-lh' not in payload[:64].lower():
+                  raise ValueError('Not a recognized LZH header')
+              with tempfile.TemporaryDirectory() as td:
+                  p = Path(td) / 'sample.lzh'; p.write_bytes(payload)
+                  arc = lhafile.Lhafile(str(p))
+                  try:
+                      infos = arc.infolist()
+                      if not infos: raise ValueError('Empty archive')
+                      members = []
+                      for i, info in enumerate(infos):
+                          raw = arc.read(info.filename)
+                          # No archive paths are used as output paths.
+                          if len(raw) > 8 * 1024 * 1024: raise ValueError('Unexpected member size')
+                          prefix = OUT / (ds + '_member' + str(i + 1))
+                          prefix.with_suffix('.bin').write_bytes(raw)
+                          text, encoding = None, None
+                          for enc in ('cp932', 'shift_jis', 'utf-8'):
+                              try:
+                                  text = raw.decode(enc); encoding = enc; break
+                              except UnicodeDecodeError: pass
+                          if text is None:
+                              text = raw.decode('cp932', errors='replace'); encoding = 'cp932-replacement'
+                          # Preserve spaces/line boundaries in decoded view; binary is the original.
+                          prefix.with_suffix('.txt').write_bytes(text.encode('utf-8'))
+                          members.append({'name': str(info.filename), 'bytes': len(raw), 'encoding': encoding,
+                                          'sha256': hashlib.sha256(raw).hexdigest(), 'lines': len(text.splitlines())})
+                      rec['members'] = members
+                  finally:
+                      if hasattr(arc, 'close'): arc.close()
+              rec['archive_sha256'] = hashlib.sha256(payload).hexdigest()
+
+          for ds in DATES:
+              dt = date.fromisoformat(ds)
+              name = 'k' + dt.strftime('%y%m%d') + '.lzh'
+              rec = {'date': ds, 'attempts': [], 'result': 'unavailable'}
+              manifest['samples'].append(rec)
+              p = cached.get(name.lower())
+              if p is not None:
+                  attempt = {'source': 'existing_cache'}; rec['attempts'].append(attempt)
+                  try:
+                      payload = p.read_bytes(); attempt['bytes'] = len(payload)
+                      extract_sample(payload, ds, rec); rec['result'] = 'cache_extracted'; continue
+                  except Exception as e:
+                      attempt['error'] = repr(e)
+              url = 'https://www1.mbrace.or.jp/od2/K/' + dt.strftime('%Y%m') + '/' + name
+              attempt = {'source': 'official_download', 'url': url}; rec['attempts'].append(attempt)
+              try:
+                  response = session.get(url, headers=headers, timeout=(15, 40))
+                  attempt.update({'http': response.status_code, 'bytes': len(response.content),
+                                  'content_type': response.headers.get('Content-Type', ''),
+                                  'lzh_header': b'-lh' in response.content[:64].lower()})
+                  if response.status_code != 200:
+                      continue
+                  extract_sample(response.content, ds, rec); rec['result'] = 'official_extracted'
+              except Exception as e:
+                  attempt['error'] = repr(e)
+          session.close()
+          (OUT / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+      - name: Save source audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boatrace-history-source-audit
+          path: source_audit/
+          if-no-files-found: error
+          retention-days: 7
