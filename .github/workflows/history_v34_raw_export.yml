@@ -1,0 +1,97 @@
+name: BOATRACE history v3.4 raw export
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Restore existing history cache (read only)
+        uses: actions/cache/restore@v4
+        with:
+          path: history_state
+          key: boatrace-history-v34-raw-export-${{ github.run_id }}
+          restore-keys: |
+            boatrace-history-
+      - name: Export original archives and verify coverage
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import re
+          import shutil
+          from collections import defaultdict
+          from datetime import date, timedelta
+          from pathlib import Path
+
+          root = Path("history_state")
+          out = Path("history_v34_raw_export")
+          out.mkdir(exist_ok=False)
+          raw = out / "raw"
+          raw.mkdir()
+          start, end = date(2021, 12, 4), date(2026, 10, 30)
+          expected = {}
+          d = start
+          while d <= end:
+              expected[d.strftime("k%y%m%d.lzh")] = d.isoformat()
+              d += timedelta(days=1)
+
+          found = defaultdict(list)
+          if root.is_dir():
+              for p in root.rglob("*"):
+                  if p.is_file() and not p.is_symlink() and p.name.lower() in expected:
+                      found[p.name.lower()].append(p)
+
+          report = {"window": [start.isoformat(), end.isoformat()],
+                    "expected_days": len(expected), "files": [],
+                    "missing": [], "conflicts": [], "identical_duplicates": [],
+                    "invalid_header": [], "sample_hash_mismatches": []}
+          sample_hashes = {'2021-12-04': 'f3d130ae6a36384c13e302edf9b8b4c02dfb33c3484c0014eb2b7140a8f80a79', '2022-06-01': '4316662a838ebd777a690dfb3d16e5993aadf722327fa43702b4a9c6715a6842', '2024-01-01': 'bc8747363f546e34ee4004abea5bdf8645f1d51e6dd042096a60e7f938ca3996', '2026-09-27': '062af8e276fc6e7a4453d82c3f0484b6b04089fe1f659cec5ff217eb5ee4ea24', '2026-10-30': 'a11bc428f81a8748d7a7cbc8f5f68045b3afe7f6d11fc6c86061e044aaff5331'}
+
+          for name, day in expected.items():
+              candidates = found.get(name, [])
+              if not candidates:
+                  report["missing"].append(day)
+                  continue
+              hashes = {}
+              for p in candidates:
+                  data = p.read_bytes()
+                  digest = hashlib.sha256(data).hexdigest()
+                  hashes.setdefault(digest, []).append(p)
+              if len(hashes) != 1:
+                  report["conflicts"].append({"date": day, "sha256": sorted(hashes)})
+                  continue
+              digest, paths = next(iter(hashes.items()))
+              p = paths[0]
+              if len(paths) > 1:
+                  report["identical_duplicates"].append({"date": day, "copies": len(paths)})
+              with p.open("rb") as f:
+                  header = f.read(7)
+              if len(header) < 7 or not re.fullmatch(rb"-l[hz][0-9d]-", header[2:7]):
+                  report["invalid_header"].append(day)
+                  continue
+              if day in sample_hashes and digest != sample_hashes[day]:
+                  report["sample_hash_mismatches"].append(day)
+              shutil.copyfile(p, raw / name)
+              report["files"].append({"date": day, "filename": name, "bytes": p.stat().st_size, "sha256": digest})
+
+          report["exported_days"] = len(report["files"])
+          report["passed"] = (report["exported_days"] == len(expected)
+                              and not report["sample_hash_mismatches"])
+          (out / "manifest.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(json.dumps({k: v for k, v in report.items() if k != "files"}, ensure_ascii=False, indent=2))
+          if not report["passed"]:
+              raise SystemExit("Export coverage or sample identity check failed; inspect manifest.")
+          PY
+      - name: Save raw archive artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boatrace-history-v34-raw-export
+          path: history_v34_raw_export/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
