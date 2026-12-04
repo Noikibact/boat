@@ -1,0 +1,95 @@
+name: BOATRACE history read-only audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Restore existing history cache
+        uses: actions/cache/restore@v4
+        with:
+          path: history_state
+          key: boatrace-history-audit-readonly-${{ github.run_id }}
+          restore-keys: |
+            boatrace-history-
+      - name: Audit SQLite read-only
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import csv
+          import json
+          import sqlite3
+          from collections import Counter, defaultdict
+          from datetime import date, timedelta
+          from pathlib import Path
+
+          db = Path("history_state/boatrace_history.sqlite")
+          out = Path("history_audit")
+          out.mkdir(exist_ok=True)
+          if not db.is_file():
+              raise SystemExit("History cache not found; audit stopped without rebuilding.")
+          start, end = "2021-12-04", "2026-12-03"
+          con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+          con.execute("PRAGMA query_only=ON")
+          lo, hi, all_rows = con.execute("SELECT min(date), max(date), count(*) FROM results").fetchone()
+          logs = {d:(s,n) for d,s,n in con.execute(
+              "SELECT date,status,rows FROM download_log WHERE date BETWEEN ? AND ?", (start,end))}
+          daily = defaultdict(Counter)
+          venues = defaultdict(Counter)
+          tot = Counter()
+          examples = []
+          hist = Counter()
+          sql = """SELECT date,venue_code,race_no,count(*),count(DISTINCT boat),
+          count(DISTINCT reg),sum(CASE WHEN rank_num=1 THEN 1 ELSE 0 END),
+          sum(CASE WHEN boat NOT BETWEEN 1 AND 6 THEN 1 ELSE 0 END)
+          FROM results WHERE date BETWEEN ? AND ?
+          GROUP BY date,venue_code,race_no ORDER BY date,venue_code,race_no"""
+          for d,v,r,n,b,reg,w,invalid in con.execute(sql,(start,end)):
+              c = Counter(races=1, rows=n, over6=int(n>6), under6=int(n<6),
+                  duplicate_boat=int(n>b), duplicate_reg=int(n>reg),
+                  excess_over6=max(0,n-6), winner_not_one=int(w!=1),
+                  invalid_boat_rows=invalid, invalid_race_no=int(not isinstance(r,int) or not 1<=r<=12))
+              tot.update(c); daily[d].update(c); venues[str(v)].update(c); hist[n]+=1
+              if (n>6 or n>b or invalid or w!=1) and len(examples)<100:
+                  examples.append([d,v,r,n,b,reg,w,invalid])
+          def write_csv(name, header, rows):
+              with (out/name).open("w",encoding="utf-8-sig",newline="") as f:
+                  writer=csv.writer(f);writer.writerow(header);writer.writerows(rows)
+          fields = ["races","rows","over6","under6","duplicate_boat","duplicate_reg",
+                    "excess_over6","winner_not_one","invalid_boat_rows","invalid_race_no"]
+          days = []
+          d = date.fromisoformat(start)
+          statuses = Counter()
+          while d <= date.fromisoformat(end):
+              key=d.isoformat(); status, logged = logs.get(key,("NO_LOG",0))
+              statuses[status]+=1
+              days.append([key,status,logged,*[daily[key][k] for k in fields]])
+              d += timedelta(days=1)
+          write_csv("daily.csv",["date","download_status","logged_rows",*fields],days)
+          codes=sorted(set(venues)|{f"{i:02d}" for i in range(1,25)})
+          write_csv("venues.csv",["venue_code",*fields],[[v,*[venues[v][k] for k in fields]] for v in codes])
+          write_csv("race_group_sizes.csv",["rows_per_race_key","race_keys"],sorted(hist.items()))
+          write_csv("anomaly_examples.csv",["date","venue_code","race_no","rows","distinct_boats","distinct_regs","winner_rows","invalid_boat_rows"],examples)
+          report = {"audit_window":[start,end],"cache_min_max":[lo,hi],"cache_total_rows":all_rows,
+                    "download_status_counts":dict(statuses),"counts":{k:tot[k] for k in fields},
+                    "venues_without_rows":[v for v in codes if not venues[v]["rows"]],
+                    "race_group_sizes":dict(sorted(hist.items())),
+                    "notes":["Database metadata audit only; NO_LOG/MISSING does not prove non-racing day.",
+                             "Winner count != 1 can include legitimate exceptional results.",
+                             "More than six rows or duplicate boat keys are structural inconsistencies.",
+                             "No database changes, no history or model upload. Raw K archive reconciliation is separate."]}
+          (out/"audit.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          print(json.dumps(report,ensure_ascii=False,indent=2))
+          con.close()
+          PY
+      - name: Save diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boatrace-history-readonly-audit
+          path: history_audit/
+          if-no-files-found: error
+          retention-days: 7
