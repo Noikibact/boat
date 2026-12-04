@@ -1,0 +1,39 @@
+name: BOATRACE history v3.4 validation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Restore historical raw archives (read only; no cache save)
+        uses: actions/cache/restore@v4
+        with:
+          path: history_state
+          key: boatrace-history-v34-validation-${{ github.run_id }}
+          restore-keys: |
+            boatrace-history-
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install archive reader
+        run: python -m pip install lhafile
+      - name: Validate five source days in a new database
+        run: |
+          python build_boatrace_history_v3_4.py --mode sample --cache-dir history_state --out history_v34_validation
+      - name: Save validation artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boatrace-history-v34-validation
+          path: |
+            history_v34_validation/audit.json
+            history_v34_validation/boatrace_history_v34.sqlite
+            history_v34_validation/VALIDATION_ONLY_CSV/
+          if-no-files-found: error
+          retention-days: 7
